@@ -26,12 +26,14 @@
 // G9_GL_LK_MIN (8) tokens or more, not inside a back-off after weak lookups, and faster by its measured rate. DFlash-2 alone
 // keeps 5 - 15 tokens a pass on code and tool calls, so a weak 6-token coincidence that verifies 23 drafts to keep 1 costs
 // more than it gains (an edit task: lookup 42 of 1012 drafts kept over 44 passes, DFlash-2 660 of 660).
+// How many of DFlash-2's drafts a pass verifies: g9-draftlen.h (G9_GL_DRAFT_ADAPT, default 1; 0: all of them, as before).
 // Stops on <|eot|> (200008) and <|end_of_text|> (200001), never on <|eom|> (200007): the turn goes on after a message.
 
 #include "glimmer.h"
 #include "glimmer_chat.h"
 #include "glimmer_vision.h"
 #include "../src/models/muse-glimmer/dflash2.h"
+#include "g9-draftlen.h"
 #include "hash/hash.h"
 #include "stb/stb_image.h"
 #include <list>
@@ -339,8 +341,16 @@ public:
                 if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
                 return true;
             };
-            long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
+            long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0, n_cut = 0, n_skip = 0;
             double dfl_ms = 0;
+            // draft lengths (g9-draftlen.h): the DFlash-2 drafts a pass verifies, by what they are expected to give
+            const bool adapt = adapt_ && dft_;
+            g9draft::Calib & cal = cal_[greedy ? 0 : 1];
+            g9draft::Rate rate;     // tokens a ms of this reply's recent cycles
+            g9draft::Worth worth;   // whether DFlash-2's own pass pays
+            float conf[dfl2::P];
+            double Pk[dfl2::P];
+            std::vector<int> take;
             bool warned = false;
             gate_.begin();
             while (emit(pend)) {
@@ -362,20 +372,38 @@ public:
                         else { lk_c = c; std::copy(d, d + c, lkd); }   // DFlash-2 goes first; these if it drafts nothing
                     }
                 }
+                double lam = 0, draft_ms = 0;
+                int nd_all = 0;   // DFlash-2's drafts before the cut
                 if (nd == 0 && spec >= 2 && dft_ && room > 0) {
-                    if (dctx_.hi == m.n_past()) {
+                    if (dctx_.hi != m.n_past()) {
+                        if (!warned) {
+                            warned = true;
+                            fprintf(stderr, "g9-server: Muse Glimmer: the drafter holds positions to %d, the state %d: no DFlash-2 drafts this reply\n", dctx_.hi, m.n_past());
+                        }
+                    } else if (adapt && !worth.draft()) ++n_skip;
+                    else {
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d));
-                        dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d, conf));
+                        draft_ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                        dfl_ms += draft_ms;
+                        for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }
                         src = nd > 0 ? 2 : 0;
-                    } else if (!warned) {
-                        warned = true;
-                        fprintf(stderr, "g9-server: Muse Glimmer: the drafter holds positions to %d, the state %d: no DFlash-2 drafts this reply\n", dctx_.hi, m.n_past());
+                        if (adapt && nd > 0) {
+                            nd_all = nd;
+                            draft_ms_ += (draft_ms - draft_ms_) * (draft_ms_ > 0 ? 0.1 : 1.0);
+                            const double col_ms = cost_.ctx_ms(m.n_past() * 1e-3);   // a column's own cost at this context
+                            lam = rate.lambda(1.0 / (cost_.ms(1) + col_ms));
+                            g9draft::chain(cal, conf, nd, Pk);
+                            g9draft::pick({g9draft::Offer{Pk, nd, col_ms}}, 1, 1 + nd, cost_, lam, take);
+                            if (take[0] < nd) ++n_cut;
+                            nd = take[0];   // DFlash-2's cycle still, also when none of its drafts is worth a column
+                        }
                     }
                 }
-                if (nd == 0 && lk_c > 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + lk_c, d); }
+                if (nd == 0 && lk_c > 0 && nd_all == 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + lk_c, d); }
                 for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
-                if (nd == 0) src = 0;
+                if (nd == 0 && nd_all == 0) src = 0;
+                const auto tv = clk::now();
                 in[0] = pend;
                 for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
                 if (nd == 0) {
@@ -412,6 +440,7 @@ public:
                         break;
                     }
                 }
+                const double pass_ms = std::chrono::duration<double, std::milli>(clk::now() - tv).count();
                 if (nd > 0) {
                     m.commit(1 + a);
                     defer_tap_ = false;
@@ -419,10 +448,20 @@ public:
                 }
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
+                const double cyc_ms = std::chrono::duration<double, std::milli>(clk::now() - tc).count();
+                if (adapt) {
+                    const double kt = (m.n_past() - 1 - a) * 1e-3;   // the context the pass's columns saw, thousands of tokens
+                    if (tkK >= 1) cost_.seen(1 + nd, pass_ms, (1 + nd) * kt);   // not the full-logits readback's passes
+                    rate.seen(1 + a, cyc_ms);
+                    if (nd_all > 0) {
+                        for (int k = 0; k < a; ++k) cal.seen(conf[k], true);
+                        if (a < nd) cal.seen(conf[a], false);
+                        worth.seen(a - lam * (cost_.ms(1 + nd) - cost_.ms(1) + cost_.ctx_ms(nd * kt)), lam * draft_ms_);
+                    }
+                }
                 ++out.cycles; out.accepted += a;
                 if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; } else ++n_plain;
-                if (dfl_ok && lk_len > 0 && (src == 1 || src == 2))
-                    gate_.seen(lk_len, src == 1, nd, a, std::chrono::duration<double, std::milli>(clk::now() - tc).count());
+                if (dfl_ok && lk_len > 0 && (src == 1 || src == 2)) gate_.seen(lk_len, src == 1, nd, a, cyc_ms);
                 bool go = true;
                 for (int j = 0; j < a && go; ++j) go = emit(in[1 + j]);
                 if (!go) break;
@@ -434,6 +473,10 @@ public:
                                 "plain %ld; %.2f tokens a pass; lookups left to DFlash-2: %ld short, %ld backing off, %ld by rate\n",
                         n_lk, acc_lk, dr_lk, n_dfl, acc_dfl, dr_dfl, n_dfl ? dfl_ms / n_dfl : 0.0, n_plain,
                         out.cycles ? (double) (out.cycles + out.accepted) / out.cycles : 0.0, gate_.n_short, gate_.n_cool, gate_.n_rate);
+            if (adapt && n_dfl + n_skip > 0)
+                fprintf(stderr, "g9-server: Muse Glimmer draft lengths: %ld of %ld DFlash-2 cycles cut short, %ld passes without a draft; a pass %.1f ms + %.2f ms "
+                                "a column + %.4f ms a column for every 1000 tokens of context, a draft %.1f ms, %.1f tokens a s\n",
+                        n_cut, n_dfl, n_skip, cost_.a(), cost_.b(), cost_.k(), draft_ms_, 1e3 * rate.raw());
         } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
             if (m.n_past() != (int) cur_.size()) { reset_state(); }
             out.finish = "cancelled";
@@ -567,6 +610,11 @@ private:
     std::vector<int32_t> cur_;      // the tokens the state holds
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     GlLookGate gate_;               // lookup vs DFlash-2
+    // draft lengths (g9-draftlen.h, G9_GL_DRAFT_ADAPT, default 1; 0: every draft the drafter gives is verified); kept for the process
+    bool adapt_ = !getenv("G9_GL_DRAFT_ADAPT") || atoi(getenv("G9_GL_DRAFT_ADAPT")) != 0;
+    g9draft::PassCost cost_;        // ms of a verify pass by its columns and context
+    g9draft::Calib cal_[2];         // drafts kept by the drafter's confidence: greedy requests, sampled ones
+    double draft_ms_ = 0;           // a DFlash-2 draft
     std::vector<StateRegion> part_[2];   // a checkpoint's regions, by card
     size_t part_bytes_ = 0;              // ... of card 0
     DevBuf bounds_;                      // DFlash2Ctx::Bounds, as a region

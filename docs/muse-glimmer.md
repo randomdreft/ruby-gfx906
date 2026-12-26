@@ -49,6 +49,7 @@ Pass these with `-e` in Docker.
 |---|---|---|
 | `G9_GL_DATE` | Today | The date in the system prompt, fixed when the server starts. Empty leaves it out |
 | `G9_GL_SPEC` | 2 | Drafting: `0` none, `1` prompt lookup only, `2` lookup and DFlash-2 |
+| `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for a few passes when drafting doesn't pay. Replies are the same. `0` checks every draft |
 | `G9_GL_IMAGE_MAX_TOKENS` | 1024 | Most tokens for one image, 16 to 4096. Fewer is faster and less detailed |
 | `G9_GL_VTHREADS` | Automatic | CPU threads for the image encoder |
 | `G9_GL_VCACHE_MB` | 1024 | System RAM, in MiB, for encoded images, so a repeated image isn't encoded again |
