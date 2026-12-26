@@ -329,13 +329,20 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     return p;
 }
 
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path) {
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path,
+                    int n_slots) {
+    n_slots = std::max(1, n_slots);
+    // several slots decode in one pass of up to 64 columns (Glimmer::forward_multi): 40 more rows of logits and attention partials
+    auto wide = [&](FitPlan & p, const GlimmerConfig & cr, bool lm, int nch) {
+        if (n_slots > 1) p.fixed += (size_t) 40 * ((lm ? (size_t) cr.n_vocab * 4 : 0) + (size_t) cr.n_head * nch * (cr.head_dim + 2) * 4);
+    };
     const char * tse = getenv("G9_TSPLIT");
     if (!(tse && *tse)) {
         FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1);
+        wide(p, c, true, 128);
         p.free = device_free_bytes();
         p.total = device_total_bytes();
-        return fit_ctx(p, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+        return fit_ctx(p, std::min(n_ctx, c.n_ctx_train), ctx_given, n_slots, model_path);
     }
     int a = -1, b = -1;
     if (sscanf(tse, "%d,%d", &a, &b) != 2) throw std::runtime_error("G9_TSPLIT=a,b");
@@ -344,6 +351,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     G9_CK(hipGetDevice(&prev));
     for (int r = 0; r < 2; ++r) {
         pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r);
+        wide(pr[r], glimmer_ts_config(c), r == 0, 256);
         G9_CK(hipSetDevice(r ? b : a));
         pr[r].free = device_free_bytes();
         pr[r].total = device_total_bytes();
@@ -352,11 +360,11 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     if (a == b) {   // both halves on one card (testing): one plan of the two
         FitPlan s = pr[0];
         s.weights += pr[1].weights; s.fixed += pr[1].fixed; s.per_slot += pr[1].per_slot; s.per_token += pr[1].per_token;
-        return fit_ctx(s, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+        return fit_ctx(s, std::min(n_ctx, c.n_ctx_train), ctx_given, n_slots, model_path);
     }
-    const int r = pr[0].max_ctx(1) <= pr[1].max_ctx(1) ? 0 : 1;
-    fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d\n", a, pr[0].max_ctx(1), b, pr[1].max_ctx(1));
-    return fit_ctx(pr[r], std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+    const int r = pr[0].max_ctx(n_slots) <= pr[1].max_ctx(n_slots) ? 0 : 1;
+    fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d\n", a, pr[0].max_ctx(n_slots), b, pr[1].max_ctx(n_slots));
+    return fit_ctx(pr[r], std::min(n_ctx, c.n_ctx_train), ctx_given, n_slots, model_path);
 }
 
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {

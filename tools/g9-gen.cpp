@@ -63,6 +63,8 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     return ok ? 0 : 1;
 }
 
+static int g_check_multi = 0;   // --check-multi S: Glimmer's forward_multi over S sequences vs decode() of each alone
+
 // the tokens after the latest earlier occurrence of the last k (4 .. 2) tokens of h, at most nmax (prompt lookup)
 static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nmax) {
     const int n = (int) h.size();
@@ -80,7 +82,8 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
 
 // Muse Glimmer: plain decode (sampler), --lookup and / or --dflash-file F (greedy: prompt-lookup drafts, else DFlash-2's,
 // verified by forward_n; the text is plain greedy decoding's), --check-n (forward_n columns vs decode, bit for bit),
-// --check-pf (decode vs batched prefill, KLD), --pp N (prefill bench).
+// --check-pf (decode vs batched prefill, KLD), --check-multi S (forward_multi's columns vs decode of each of S sequences
+// alone, bit for bit), --pp N (prefill bench).
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
                        bool lookup, const std::string & dflash, int dfl_n_max, bool unsupported) {
@@ -95,7 +98,8 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             if (stat(dflash.c_str(), &sd) != 0) { fprintf(stderr, "g9-gen: cannot read %s\n", dflash.c_str()); return 1; }
             fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(gc.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
         }
-        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path);
+        if (g_check_multi > 0) { go.n_slots = std::max(1, std::min(8, g_check_multi)); go.n_batch = Glimmer::BMAX; }
+        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path, go.n_slots);
         Glimmer m(f, gc, go);
         G9_CK(hipSetDevice(m.home_device()));
         std::unique_ptr<DFlash2Drafter> dft;
@@ -128,6 +132,87 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 if (it) fprintf(stderr, "pp %d: %.2f s (%.1f tok/s)\n", pp, dt, pp / dt);
             }
             return 0;
+        }
+        if (g_check_multi > 0) {
+            // Each sequence holds another prefix of the prompt and goes on greedily by decode() for K tokens: the reference rows.
+            // Back at its prefix, the same tokens run as columns of forward_multi beside the other sequences' columns, in several
+            // layouts (even, uneven and reversed, wide, one sequence alone, after a partial commit).
+            const int S = m.n_slots(), K = std::max(2, std::min(16, n_gen));
+            if ((int) toks.size() < 4 * S + 2) { fprintf(stderr, "g9-gen: --check-multi needs a prompt of %d+ tokens\n", 4 * S + 2); return 1; }
+            if (!m.multi_exact()) fprintf(stderr, "check-multi: note: G9_GL_W4 is not 1, so narrow and wide passes use different matvecs: differences are expected\n");
+            std::vector<int> base(S);
+            std::vector<std::vector<int32_t>> seq(S);
+            std::vector<std::vector<std::vector<float>>> dl(S);
+            std::vector<float> row(V);
+            for (int sl = 0; sl < S; ++sl) {
+                const int len = (int) toks.size() - 1 - 3 * sl;
+                m.select(sl);
+                m.prefill(toks.data(), len);
+                base[sl] = m.n_past();
+                seq[sl].push_back(toks[len]);
+                for (int i = 0; i < K; ++i) {
+                    m.decode(seq[sl].back());
+                    m.logits_to_host(row.data());
+                    dl[sl].push_back(row);
+                    seq[sl].push_back((int32_t) (std::max_element(row.begin(), row.end()) - row.begin()));
+                }
+                m.set_n_past(base[sl]);
+            }
+            m.select(0);
+            int bad = 0, cols = 0, passes = 0;
+            double md = 0;
+            // one pass: segment i = n[i] tokens of sequence order[i] from its offset off[]; compares; commits keep[i]
+            auto run = [&](const std::vector<int> & order, const std::vector<int> & n, std::vector<int> & off, const std::vector<int> & keep) {
+                std::vector<Glimmer::MultiSeg> sg;
+                std::vector<int32_t> in;
+                for (size_t i = 0; i < order.size(); ++i) {
+                    sg.push_back({order[i], n[i]});
+                    for (int j = 0; j < n[i]; ++j) in.push_back(seq[order[i]][off[order[i]] + j]);
+                }
+                m.forward_multi(sg.data(), (int) sg.size(), in.data());
+                int c = 0;
+                for (size_t i = 0; i < order.size(); ++i)
+                    for (int j = 0; j < n[i]; ++j, ++c) {
+                        m.row_to_host(m.logits_n(c), row.data());
+                        const std::vector<float> & ref = dl[order[i]][off[order[i]] + j];
+                        if (memcmp(row.data(), ref.data(), (size_t) V * 4)) {
+                            ++bad;
+                            double d = 0;
+                            for (int v = 0; v < V; ++v) d = std::max(d, (double) fabsf(row[v] - ref[v]));
+                            md = std::max(md, d);
+                            fprintf(stderr, "pass %d column %d (sequence %d, token %d): DIFFERS (max |diff| %.3g)\n", passes, c, order[i], off[order[i]] + j, d);
+                        }
+                        ++cols;
+                    }
+                std::vector<int32_t> am(c);
+                m.argmax_rows(c, am.data());
+                c = 0;
+                for (size_t i = 0; i < order.size(); ++i)
+                    for (int j = 0; j < n[i]; ++j, ++c)
+                        if (am[c] != seq[order[i]][off[order[i]] + j + 1]) { ++bad; fprintf(stderr, "pass %d column %d: argmax_rows differs\n", passes, c); }
+                m.commit_multi(keep.data());
+                for (size_t i = 0; i < order.size(); ++i) off[order[i]] += keep[i];
+                ++passes;
+            };
+            std::vector<int> zero(S, 0), off(S, 0), ord(S), rev(S), nk(S), nu(S), nw(S);
+            for (int sl = 0; sl < S; ++sl) {
+                ord[sl] = sl; rev[sl] = S - 1 - sl;
+                nk[sl] = std::min(K, GLW4_NT / S > 0 ? GLW4_NT / S : 1); nu[sl] = 1 + (rev[sl] * 5 + 2) % K; nw[sl] = std::min(K, m.multi_max() / S);
+            }
+            run(ord, nk, off, zero);                 // up to 16 columns in all: one k_gl_w4 launch
+            run(rev, nu, off, zero);                 // uneven, the sequences in another order
+            run(ord, nw, off, zero);                 // as wide as it goes
+            run({ord[S - 1]}, {K}, off, {0});        // one sequence alone
+            // a partial commit, then the rest from there (the rows of the kept columns are read as keys)
+            std::vector<int> part(S), rest(S);
+            for (int sl = 0; sl < S; ++sl) { part[sl] = std::min(nw[sl], 1 + sl % (K - 1)); rest[S - 1 - sl] = std::min(K - part[sl], m.multi_max() / S); }
+            run(ord, nw, off, part);
+            run(rev, rest, off, zero);
+            for (int sl = 0; sl < S; ++sl)           // every sequence's count is what was kept
+                if (m.n_past_of(sl) != base[sl] + off[sl]) { ++bad; fprintf(stderr, "sequence %d: n_past %d, expected %d\n", sl, m.n_past_of(sl), base[sl] + off[sl]); }
+            fprintf(stderr, "check-multi: %d sequences, %d passes, %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n",
+                    S, passes, bad, cols, md, bad ? "FAIL" : "PASS");
+            return bad ? 2 : 0;
         }
         if (check_pf_) {
             std::vector<std::vector<float>> la;
@@ -289,6 +374,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") mtp_gap = std::stof(next());       // adaptive depth (as G9_MTP_GAP)
         else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
+        else if (a == "--check-multi") g_check_multi = std::stoi(next());   // Glimmer: forward_multi over N sequences vs decode()
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit

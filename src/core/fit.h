@@ -49,8 +49,11 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
 // rank -1: one card; 0 / 1: that rank of the tensor split G9_TSPLIT=a,b (half of each tensor glimmer_ts_slice cuts, rank 1
 // without the lm head). No card needed (free / total 0).
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank);
-// fit_ctx over one card, or with G9_TSPLIT=a,b over both ranks (the card with the least room decides)
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path);
+// fit_ctx over one card, or with G9_TSPLIT=a,b over both ranks (the card with the least room decides). n_slots (g9-server
+// --slots): sequences, each its own KV cache (FitPlan::per_token a context token of the global layers, per_slot the
+// sliding-window rings); the caller counts the drafter's context of each in fit_extra
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path,
+                    int n_slots = 1);
 
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.

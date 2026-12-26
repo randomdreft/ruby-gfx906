@@ -166,12 +166,23 @@ static void launch_mix(int nt, int E, const float * xi, const void * tv, const f
 // positions, so with base = the last multiple of W at or below its last position one compare gives the row (base 0: row = k)
 __host__ __device__ __forceinline__ int gl_row(int k, int base, int W) { const int r = k - base; return r < 0 ? r + W : r; }
 
+// forward_multi (one pass for several sequences): a column's position, its sequence's ring wrap and its sequence, and each
+// sequence's K and V of a layer. In buffers of the model's own (cols_, kvt_).
+struct GlCol { int pos, base, seq, pad; };
+struct GlCol16 { GlCol c[16]; };
+struct GlKv { __half * k, * v; };
+__global__ void k_gl_cols(GlCol * __restrict__ dst, GlCol16 v, int n) { for (int i = 0; i < n; ++i) dst[i] = v.c[i]; }
+__global__ void k_gl_kvt(GlKv * __restrict__ dst, __half * k, __half * v) { dst->k = k; dst->v = v; }
+
 // per (head, token): q / k head rms norm * attn_q_norm / attn_k_norm; RoPE NORM (consecutive pairs) on sliding-window
 // layers (rope_pattern = is_swa); K and V rows to the f16 cache at row gl_row(p, base, W). Blocks 0 .. Hq - 1 the q heads (in place),
-// Hq .. Hq + Hkv - 1 the kv heads.
+// Hq .. Hq + Hkv - 1 the kv heads. TAB (forward_multi): column tk's position, ring wrap and cache come from cols[tk] / kvt
+// (kc, vc, p0, base unused), the same arithmetic.
+template <bool TAB>
 __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
         const float * __restrict__ qn, const float * __restrict__ kn, __half * __restrict__ kc, __half * __restrict__ vc,
-        int Hq, int Hkv, float eps, int p0, int base, int W, int rope, float theta_scale, int64_t kvrow) {
+        int Hq, int Hkv, float eps, int p0, int base, int W, int rope, float theta_scale, int64_t kvrow,
+        const GlCol * __restrict__ cols, const GlKv * __restrict__ kvt) {
     __shared__ float sh[HD / 64 > 0 ? HD / 64 : 1];
     __shared__ float rr[HD];
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
@@ -181,7 +192,12 @@ __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const floa
     const float s = gl_block_sum<HD>(x * x, sh);
     const float r = rsqrtf(s / HD + eps);
     float y = (x * r) * (isq ? qn[d] : kn[d]);
-    const int p = p0 + tk;
+    int p = p0 + tk;
+    if constexpr (TAB) {
+        const GlCol c = cols[tk];
+        const GlKv kv = kvt[c.seq];
+        p = c.pos; base = rope ? c.base : 0; kc = kv.k; vc = kv.v;
+    }
     if (rope) {
         rr[d] = y;
         __syncthreads();
@@ -248,9 +264,11 @@ __host__ __device__ __forceinline__ int gl_ch(int R, int nchmax) {
 // split-K attention for decode / forward_n: block (token, chunk, kv head), 256 threads; the G q heads of the kv head
 // share every K / V load. F16Q: QK^T in packed fp16 (v_pk_fma_f16) with fp32 reduction & online softmax. V is loaded
 // cooperatively into LDS (2 uint4s/thread, zero duplicate loads across head groups).
-template <int G, bool F16Q>
+// TAB (forward_multi): column tk's position, ring wrap and K / V come from cols[tk] / kvt (K, V, p0, base unused).
+template <int G, bool F16Q, bool TAB = false>
 __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
-        float * __restrict__ part, int p0, int base, int W, int swa, int64_t kvrow, int Hq, int nchmax, float scale) {
+        float * __restrict__ part, int p0, int base, int W, int swa, int64_t kvrow, int Hq, int nchmax, float scale,
+        const GlCol * __restrict__ cols, const GlKv * __restrict__ kvt) {
     static_assert(G % 2 == 0 && G <= 16, "G");
     constexpr int GH = G / 2;
     constexpr bool USE_G4 = (G >= 4);
@@ -261,7 +279,12 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     __shared__ float sc[G][32], cr[G], ml[G][2];
     const int kvh = blockIdx.z, ch = blockIdx.y, nch = gridDim.y, tk = blockIdx.x;
     const int t = threadIdx.x, key = t >> 3, part8 = t & 7;
-    const int p = p0 + tk;
+    int p = p0 + tk;
+    if constexpr (TAB) {
+        const GlCol c = cols[tk];
+        const GlKv kv = kvt[c.seq];
+        p = c.pos; base = swa > 0 ? c.base : 0; K = kv.k; V = kv.v;
+    }
     const int lo = swa > 0 ? max(0, p - swa + 1) : 0, R = p + 1 - lo;
     const int CH = gl_ch(R, nchmax);
     const int k0 = lo + ch * CH, k1 = min(p + 1, k0 + CH);
@@ -720,17 +743,16 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 
     pm_ = std::max(NMAX + 1, env_int("G9_PCHUNK", o.prefill_chunk));
     pf_min_ = env_int("G9_PF_MIN", NMAX + 1);
+    nb_ = std::max(nb_, std::min(BMAX, o.n_batch));
     T_ = std::max(pm_, nb_);
     const int E = c.n_embd, F = c.n_ff, Hq = c.n_head, Hkv = c.n_head_kv;
     kvrow_ = (int64_t) Hkv * HD;
     // KV: global layers n_ctx rows; sliding-window layers a ring of window + a pass (never more than n_ctx)
     W_ = std::min(o_.n_ctx, c.n_swa - 1 + T_);
-    kc_.resize(c.n_layer); vc_.resize(c.n_layer);
-    for (int il = 0; il < c.n_layer; ++il) {
-        const size_t rows = c.is_swa[il] ? W_ : o_.n_ctx;
-        kc_[il].alloc(rows * kvrow_ * 2);
-        vc_[il].alloc(rows * kvrow_ * 2);
-    }
+    if (o_.n_slots < 1 || o_.n_slots > 64) throw std::runtime_error("glimmer: n_slots " + std::to_string(o_.n_slots) + " (1 .. 64)");
+    seqs_.resize(o_.n_slots);
+    alloc_kv(kc_, vc_);
+    for (int s = 1; s < o_.n_slots; ++s) alloc_kv(seqs_[s].kc, seqs_[s].vc);
     const size_t T = T_;
     for (auto & x : xres_) x.alloc(T * E * 4);
     xn_.alloc(T * E * 4); t_.alloc(T * E * 4);
@@ -738,14 +760,14 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     q_.alloc(T * Hq * HD * 4); g_.alloc(T * Hq * HD * 4); ao_.alloc(T * Hq * HD * 4);
     k_.alloc(T * Hkv * HD * 4); v_.alloc(T * Hkv * HD * 4);
     fg_.alloc(T * F * 4); fu_.alloc(T * F * 4);
-    if (rank_ == 0) logits_.alloc((size_t) NMAX * c.n_vocab * 4);
+    if (rank_ == 0) logits_.alloc((size_t) nb_ * c.n_vocab * 4);
     nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
     part_.alloc((size_t) nb_ * Hq * nchmax_ * (HD + 2) * 4);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
     G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocDefault));
     G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
     G9_CK(hipEventRecord(pin_ev_, st_));
-    amax_.alloc(NMAX * 4);
+    amax_.alloc(nb_ * 4);
     if (rank_ == 0) {
         lmq8_.alloc((size_t) NMAX * q8_bytes(c0_.n_embd)); lmq8_rows_ = NMAX;   // lm_head_raw (drafter blocks <= 16 rows)
         tk_nb_ = (c0_.n_vocab + 4095) / 4096;
@@ -754,7 +776,16 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         G9_CK(hipHostMalloc((void **) &tkv_h_, (size_t) NMAX * 64 * 4, hipHostMallocDefault));
         G9_CK(hipHostMalloc((void **) &tki_h_, (size_t) NMAX * 64 * 4, hipHostMallocDefault));
     }
-    G9_CK(hipHostMalloc((void **) &amax_h_, NMAX * 4, hipHostMallocDefault));
+    G9_CK(hipHostMalloc((void **) &amax_h_, nb_ * 4, hipHostMallocDefault));
+    {   // forward_multi's tables: the columns' (written by each pass) and every sequence's K / V of every layer (now, for good)
+        cols_.alloc(BMAX * sizeof(GlCol));
+        kvt_.alloc((size_t) c.n_layer * o_.n_slots * sizeof(GlKv));
+        for (int il = 0; il < c.n_layer; ++il)
+            for (int sq = 0; sq < o_.n_slots; ++sq) {
+                const std::vector<DevBuf> & kq = sq == 0 ? kc_ : seqs_[sq].kc, & vq = sq == 0 ? vc_ : seqs_[sq].vc;
+                k_gl_kvt<<<1, 1, 0, st_>>>(kvt_.as<GlKv>() + (size_t) il * o_.n_slots + sq, kq[il].as<__half>(), vq[il].as<__half>());
+            }
+    }
     {   // k_gl_w4's activation records at the widest K and launch (gl_w4_mv grows them past that; a grow syncs the device)
         const int64_t kmax = std::max({(int64_t) E, (int64_t) F, (int64_t) Hq * HD});
         w4y_.alloc(gl_w4_rec_bytes(kmax, GLW4_NT));
@@ -831,6 +862,30 @@ hipStream_t Glimmer::peer_stream() const { return ts_ ? ts_->peer->st_ : nullptr
 
 // ------------------------------------------------------------------ state
 
+void Glimmer::alloc_kv(std::vector<DevBuf> & kc, std::vector<DevBuf> & vc) {
+    kc.resize(c_.n_layer); vc.resize(c_.n_layer);
+    for (int il = 0; il < c_.n_layer; ++il) {
+        const size_t rows = c_.is_swa[il] ? W_ : o_.n_ctx;
+        kc[il].alloc(rows * kvrow_ * 2);
+        vc[il].alloc(rows * kvrow_ * 2);
+    }
+}
+
+// The current sequence's KV and counters are the members; the others wait in seqs_. Nothing is copied or synchronised: the
+// kernels of the passes already queued hold their buffers' addresses, and those stay valid
+void Glimmer::select(int slot) {
+    if (slot == sel_) return;   // both ranks hold the same one
+    if (slot < 0 || slot >= (int) seqs_.size()) throw std::runtime_error("glimmer: select slot " + std::to_string(slot) + " of " + std::to_string(seqs_.size()));
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.select(slot); }); return; }
+    Seq & out = seqs_[sel_], & in = seqs_[slot];
+    out.kc.swap(kc_); out.vc.swap(vc_);
+    out.n_past = n_past_; out.sbase = sbase_;
+    kc_.swap(in.kc); vc_.swap(in.vc);
+    n_past_ = in.n_past; sbase_ = in.sbase;
+    last_n_ = 0; tap_n_ = 0; ring_ = 0;
+    sel_ = slot;
+}
+
 void Glimmer::reset() {
     if (ts_fan()) { ts_run([](Glimmer & r) { r.reset(); }); return; }
     n_past_ = 0; last_n_ = 0; sbase_ = 0; ring_ = 0; tap_n_ = 0;
@@ -852,11 +907,16 @@ void Glimmer::set_n_past(int n) {
 // the ring rows a pass of nt tokens at p0 needs and writes: its window is still held, the oldest rows go
 void Glimmer::swa_ring(int p0, int nt) {
     if (!c_.n_swa_layers()) return;
-    if (p0 > 0 && p0 < min_rewind()) throw std::runtime_error("glimmer: position below the sliding window's rows");
-    if (W_ >= o_.n_ctx) { ring_ = 0; return; }   // every position has its row
+    ring_ = swa_ring_of(p0, nt, sbase_);
+}
+
+int Glimmer::swa_ring_of(int p0, int nt, int & sbase) const {
+    if (!c_.n_swa_layers()) return 0;
+    if (p0 > 0 && sbase > 0 && p0 < sbase + c_.n_swa - 1) throw std::runtime_error("glimmer: position below the sliding window's rows");
+    if (W_ >= o_.n_ctx) return 0;   // every position has its row
     if (std::min(p0, c_.n_swa - 1) + nt > W_) throw std::runtime_error("glimmer: pass longer than the sliding window's room");
-    ring_ = (p0 + nt - 1) / W_ * W_;
-    sbase_ = std::max(sbase_, p0 + nt - W_);
+    sbase = std::max(sbase, p0 + nt - W_);
+    return (p0 + nt - 1) / W_ * W_;
 }
 
 std::vector<StateRegion> Glimmer::state_regions(int rank) const {
@@ -952,24 +1012,41 @@ void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out
     }
 }
 
-void Glimmer::attn_dec(int il, int nt, int p0) {
-    const GlimmerConfig & c = c_;
-    const int swa = c.is_swa[il] ? c.n_swa : 0, base = swa ? ring_ : 0, G = c.n_head / c.n_head_kv;
+int Glimmer::dec_nch(int nt, int p0, int swa) const {
     int nch = 1;
     for (int t = 0; t < nt; ++t) {
         const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0, R = p + 1 - lo;
         nch = std::max(nch, (R + gl_ch(R, nchmax_) - 1) / gl_ch(R, nchmax_));
     }
+    return nch;
+}
+
+void Glimmer::attn_dec(int il, int nt, int p0) {
+    const GlimmerConfig & c = c_;
+    const int swa = c.is_swa[il] ? c.n_swa : 0, base = swa ? ring_ : 0, G = c.n_head / c.n_head_kv;
+    const int nch = multi_ ? mnch_[swa ? 1 : 0] : dec_nch(nt, p0, swa);
+    const GlCol * cols = cols_.as<GlCol>();
+    const GlKv * kvt = kvt_.as<GlKv>() + (size_t) il * seqs_.size();
     const dim3 grid(nt, nch, c.n_head_kv);
     const __half * K = kc_[il].as<__half>(), * Vv = vc_[il].as<__half>();
     float * part = part_.as<float>();
     auto launch_dec = [&](auto f16_tag) {
         constexpr bool F16 = decltype(f16_tag)::value;
+        if (multi_) {   // the table kernels: position, ring wrap, K and V a column
+            switch (G) {
+                case 16: k_gl_attn<16, F16, true><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
+                case 8:  k_gl_attn<8,  F16, true><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
+                case 4:  k_gl_attn<4,  F16, true><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
+                case 2:  k_gl_attn<2,  F16, true><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
+                default: throw std::runtime_error("glimmer: " + std::to_string(G) + " q heads a kv head (2, 4, 8 or 16)");
+            }
+            return;
+        }
         switch (G) {
-            case 16: k_gl_attn<16, F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 8:  k_gl_attn<8,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 4:  k_gl_attn<4,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 2:  k_gl_attn<2,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
+            case 16: k_gl_attn<16, F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
+            case 8:  k_gl_attn<8,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
+            case 4:  k_gl_attn<4,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
+            case 2:  k_gl_attn<2,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, W_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, cols, kvt); break;
             default: throw std::runtime_error("glimmer: " + std::to_string(G) + " q heads a kv head (2, 4, 8 or 16)");
         }
     };
@@ -1148,8 +1225,14 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         mv(Wk, nullptr, q8_.p, k_.as<float>(), nt);
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
-    k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
-        V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, kvrow_);
+    if (multi_)
+        k_gl_qk<true><<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
+            V(il, "attn_k_norm.weight"), nullptr, nullptr, Hq, Hkv, c.eps, 0, 0, W_, swa ? 1 : 0, ts, kvrow_,
+            cols_.as<GlCol>(), kvt_.as<GlKv>() + (size_t) il * seqs_.size());
+    else
+        k_gl_qk<false><<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
+            V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, kvrow_,
+            nullptr, nullptr);
     const bool pf = gemm && nt > NMAX;
     if (pf) attn_pf(il, nt, p0);
     else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
@@ -1224,6 +1307,7 @@ const float * Glimmer::pass_head(int nt, int lm, float * host) {
     int m = 0;
     for (int r0 = 0; r0 < nt; r0 += NMAX) {
         m = std::min(NMAX, nt - r0);
+        if (!host) lg = logits_.as<float>() + (size_t) r0 * V;   // every row stays (forward_multi: up to nb_ rows)
         mv(*lm_, nullptr, q8 + (size_t) r0 * ys, lg, m);
         k_gl_softcap<<<(unsigned) ((m * V + 255) / 256), 256, 0, st_>>>(lg, m * V, c_.logit_scale, c_.softcap);
         if (host) {
@@ -1305,6 +1389,60 @@ void Glimmer::commit(int a) {
     n_past_ += a; last_n_ = 0;
 }
 
+// ---- one pass, several sequences
+
+void Glimmer::forward_multi(const MultiSeg * segs, int nseg, const int32_t * toks) {
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.forward_multi(segs, nseg, toks); }); return; }
+    int nt = 0;
+    uint64_t seen = 0;
+    if (nseg < 1) throw std::runtime_error("glimmer: forward_multi without a segment");
+    for (int i = 0; i < nseg; ++i) {
+        const int sl = segs[i].slot;
+        if (sl < 0 || sl >= (int) seqs_.size() || (seen >> sl & 1) || segs[i].n < 1) throw std::runtime_error("glimmer: forward_multi: a bad segment");
+        seen |= (uint64_t) 1 << sl;
+        if (n_past_of(sl) + segs[i].n > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens)");
+        nt += segs[i].n;
+    }
+    if (nt > nb_) throw std::runtime_error("glimmer: forward_multi of " + std::to_string(nt) + " columns (1 .. " + std::to_string(nb_) + ")");
+    G9_CK(hipEventSynchronize(pin_ev_));
+    embed_host(toks, nt, pin_);
+    pass_multi(segs, nseg, nt);
+    mseg_.assign(segs, segs + nseg);
+    last_n_ = 0;
+}
+
+void Glimmer::commit_multi(const int * a) {
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.commit_multi(a); }); return; }
+    for (size_t i = 0; i < mseg_.size(); ++i)
+        if (a[i] < 0 || a[i] > mseg_[i].n) throw std::runtime_error("glimmer: commit_multi " + std::to_string(a[i]) + " of " + std::to_string(mseg_[i].n) + " columns");
+    for (size_t i = 0; i < mseg_.size(); ++i) (mseg_[i].slot == sel_ ? n_past_ : seqs_[(size_t) mseg_[i].slot].n_past) += a[i];
+    mseg_.clear();
+}
+
+// as pass() on the matvecs, every row's logits; the columns' positions and caches from the tables
+void Glimmer::pass_multi(const MultiSeg * segs, int nseg, int nt) {
+    const GlimmerConfig & c = c_;
+    GlCol16 cv[BMAX / 16] = {};
+    mnch_[0] = mnch_[1] = 1;
+    for (int i = 0, k = 0; i < nseg; ++i) {
+        const int sl = segs[i].slot, p0 = n_past_of(sl);
+        const int ring = swa_ring_of(p0, segs[i].n, sl == sel_ ? sbase_ : seqs_[(size_t) sl].sbase);
+        mnch_[0] = std::max(mnch_[0], dec_nch(segs[i].n, p0, 0));
+        mnch_[1] = std::max(mnch_[1], dec_nch(segs[i].n, p0, c.n_swa));
+        for (int j = 0; j < segs[i].n; ++j, ++k) cv[k / 16].c[k % 16] = GlCol{p0 + j, ring, sl, 0};
+    }
+    struct Off { bool & m; ~Off() { m = false; } } off{multi_};
+    multi_ = true;
+    for (int k = 0; k < nt; k += 16) k_gl_cols<<<1, 1, 0, st_>>>(cols_.as<GlCol>() + k, cv[k / 16], std::min(16, nt - k));
+    upload_rows(pin_, nt);
+    launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
+        V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+    for (int il = 0; il < c.n_layer; ++il) layer(il, nt, 0, false, false);
+    tap_n_ = (!tap_on_ || taps_.empty() || rank_ != 0) ? 0 : nt;
+    tap_p0_ = -1;   // rows of several sequences: the caller knows which
+    pass_head(nt, 2, nullptr);
+}
+
 const float * Glimmer::logits_n(int i) const { return logits_.as<float>() + (size_t) i * c0_.n_vocab; }
 
 // n rows (host): token ids (toks) or embedding rows (rows), in chunks; committed
@@ -1348,7 +1486,7 @@ void Glimmer::row_to_host(const float * row, float * out) const {
 }
 
 void Glimmer::argmax_rows(int n, int32_t * ids) {
-    if (n < 1 || n > NMAX) throw std::runtime_error("glimmer: argmax_rows of 1 .. 24 rows");
+    if (n < 1 || n > nb_) throw std::runtime_error("glimmer: argmax_rows of 1 .. " + std::to_string(nb_) + " rows");
     k_gl_argmax<<<n, 1024, 0, st_>>>(logits_.as<float>(), c0_.n_vocab, amax_.as<int>());
     G9_CK(hipMemcpyAsync(amax_h_, amax_.p, (size_t) n * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));

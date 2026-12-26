@@ -11,6 +11,16 @@
 // possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
 // Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
 //
+// Sequences (GlimmerOptions::n_slots, g9-server --slots N): each has its own KV cache and its own n_past() and swa_base();
+// the weights, the pass buffers, the logits and the taps are the model's. select(slot) makes one of them the current one:
+// every call here (passes, rewinds, state_regions, ..) is about the current sequence, and one pass runs at a time, so a
+// caller with several sequences takes turns (g9-server-glimmer.inc). One slot: nothing is allocated or done for it.
+//
+// forward_multi (g9-server's batched decode, G9_GL_BATCH): one pass whose columns belong to several sequences, each at its
+// own position. k_gl_qk<true> / k_gl_attn<.., true> take a column's position, ring wrap and its sequence's K / V from a
+// table the pass writes (cols_) and a fixed one (kvt_); every other kernel is column-local already. With G9_GL_W4=1 a
+// column's logits are decode()'s of that sequence alone, bit for bit (g9-gen --check-multi).
+//
 // Hooks for DFlash2 (phase 2) and vision (phase 3):
 //   - set_tap_layers: the residual stream entering the listed layers (llama.cpp's t_layer_inp[il], what dflash2 reads
 //     for target_layers), captured by every pass into tap_buffer() [tap_rows()][n_taps * n_embd] on the home card;
@@ -55,6 +65,8 @@ struct GlTsComm;
 struct GlimmerOptions {
     int n_ctx = 4096;
     int prefill_chunk = 512;   // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
+    int n_slots = 1;           // sequences, each with a KV cache of n_ctx tokens (select)
+    int n_batch = 0;           // columns a forward_multi at most (0: NMAX; up to BMAX. Past NMAX: wider logits / attention scratch)
 };
 
 bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as matrices (Weights::load is_mat)
@@ -81,6 +93,12 @@ public:
     bool tsplit() const { return comm_ != nullptr; }
     int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
+
+    // ---- sequences: the one every other call is about. Its KV, n_past() and swa_base() are swapped in (no copy, no
+    // synchronisation: the buffers stay where they are); forward_n's uncommitted rows and the taps of the last pass are dropped
+    int n_slots() const { return (int) seqs_.size(); }
+    int slot() const { return sel_; }
+    void select(int slot);
 
     void reset();                     // empty sequence
     void set_n_past(int n);           // rewind (or confirm) to n tokens; throws below min_rewind()
@@ -109,6 +127,21 @@ public:
     void forward_n_embd(const float * rows, int n);
     void commit(int a);
     const float * logits_n(int i) const;
+
+    // ---- one pass for several sequences (g9-server's batched decode): segment i is n consecutive tokens of sequence
+    // `slot` at that sequence's own n_past (each slot at most once), the columns in segment order, multi_max() in all; the
+    // current sequence (select) stays what it is. Not committed: commit_multi(a) keeps the first a[i] columns of segment i.
+    // logits_n(c) / argmax_rows / topk_rows: column c's; tap_buffer() row c: its taps (no on_tap call: the caller hands the
+    // rows of each segment to its own drafter context). A column's kernels read and write its own sequence's cache only, and
+    // every other kernel of a pass is column-local, so with multi_exact() a column's logits are those of forward_n /
+    // decode() of its sequence alone, bit for bit, whatever the other columns are (g9-gen --check-multi).
+    struct MultiSeg { int slot, n; };
+    void forward_multi(const MultiSeg * segs, int nseg, const int32_t * toks);
+    void commit_multi(const int * a);
+    int multi_max() const { return nb_; }
+    bool multi_exact() const { return mv_exact(); }
+    int n_past_of(int slot) const { return slot == sel_ ? n_past_ : seqs_[(size_t) slot].n_past; }
+    int min_rewind_of(int slot) const { const int sb = slot == sel_ ? sbase_ : seqs_[(size_t) slot].sbase; return sb > 0 ? sb + c_.n_swa - 1 : 0; }
 
     // ---- prefill: n tokens at n_past .., committed, in chunks of pchunk() (fewer than G9_PF_MIN (25) tokens: forward_n's
     // matvecs). all_logits (host, n x n_vocab floats, optional): every token's logits. Returns the last token's device logits.
@@ -152,6 +185,7 @@ private:
     // 1 the last into row 0, 2 all; host: copied there too). Returns the last row's device logits (rank 0).
     // mvp: on the matvecs and the split-K attention whatever nt (up to nb_ rows; lm 0 or 1), as a decode of each row
     const float * pass(const float * rows, int nt, int lm, float * host, bool mvp = false);
+    void pass_multi(const MultiSeg * segs, int nseg, int nt);
     // every Q4_K product of a pass on k_gl_w4 at any width: a matvec pass's row has decode()'s bits
     bool mv_exact() const { return all_w4_ && w4min_ == 1 && vgemm_ == 0; }
     const float * pass_head(int nt, int lm, float * host);
@@ -166,6 +200,8 @@ private:
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: ring_ for its rows and sbase_ for what remains valid
+    int swa_ring_of(int p0, int nt, int & sbase) const;   // the same for a sequence whose oldest held position is sbase: its wrap
+    int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn for these columns
     const DevMat & M(int il, const char * n) const;
     const float * V(int il, const char * n) const;
 
@@ -186,8 +222,19 @@ private:
     GlTsComm * comm_ = nullptr;
     int rank_ = 0, dev_ = 0;
 
-    // KV: per layer K, V; SWA layers a ring of W_ rows (row = pos % W_), positions >= sbase_ valid
+    // KV: per layer K, V; SWA layers a ring of W_ rows (row = pos % W_), positions >= sbase_ valid. The current sequence's:
+    // the others' are parked in seqs_ (select swaps)
+    struct Seq { std::vector<DevBuf> kc, vc; int n_past = 0, sbase = 0; };
+    std::vector<Seq> seqs_;                   // [n_slots]; seqs_[sel_] is empty while its state is in the members below
+    int sel_ = 0;
+    void alloc_kv(std::vector<DevBuf> & kc, std::vector<DevBuf> & vc);
     std::vector<DevBuf> kc_, vc_;
+    // forward_multi: a column's position / ring wrap / sequence (cols_, written by each pass) and every sequence's K and V
+    // by layer (kvt_ [n_layer][n_slots], fixed: select swaps the buffers' owners, not their addresses)
+    DevBuf cols_, kvt_;
+    bool multi_ = false;                      // a forward_multi pass is being launched (layer / attn_dec)
+    int mnch_[2] = {1, 1};                    // its key chunks: global / sliding-window layers
+    std::vector<MultiSeg> mseg_;              // the last forward_multi's segments (commit_multi)
     int W_ = 0, sbase_ = 0, ring_ = 0;        // ring_: gl_row's wrap base for the running pass
     int64_t kvrow_ = 0;                       // halves a KV row (n_head_kv * head_dim)
 
