@@ -720,7 +720,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 
     pm_ = std::max(NMAX + 1, env_int("G9_PCHUNK", o.prefill_chunk));
     pf_min_ = env_int("G9_PF_MIN", NMAX + 1);
-    T_ = std::max(pm_, NMAX);
+    T_ = std::max(pm_, nb_);
     const int E = c.n_embd, F = c.n_ff, Hq = c.n_head, Hkv = c.n_head_kv;
     kvrow_ = (int64_t) Hkv * HD;
     // KV: global layers n_ctx rows; sliding-window layers a ring of window + a pass (never more than n_ctx)
@@ -740,7 +740,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     fg_.alloc(T * F * 4); fu_.alloc(T * F * 4);
     if (rank_ == 0) logits_.alloc((size_t) NMAX * c.n_vocab * 4);
     nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
-    part_.alloc((size_t) NMAX * Hq * nchmax_ * (HD + 2) * 4);
+    part_.alloc((size_t) nb_ * Hq * nchmax_ * (HD + 2) * 4);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
     G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocDefault));
     G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
@@ -767,6 +767,11 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     GL_RB(rocblas_set_atomics_mode(h, rocblas_atomics_not_allowed));   // the same bits every run (and on both cards)
     blas_ = h;
     tap_of_.assign(c.n_layer, -1);
+    all_w4_ = true;
+    for (int il = 0; il < c.n_layer; ++il)
+        for (const char * n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight", "ffn_gate.weight",
+                               "ffn_up.weight", "ffn_down.weight"})
+            all_w4_ = all_w4_ && gl_w4_ok(M(il, n));
     G9_CK(hipStreamSynchronize(st_));
     if (ts_) {
         std::exception_ptr e = ts_->worker->wait();
@@ -1145,7 +1150,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
     }
     k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
         V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, kvrow_);
-    const bool pf = nt > NMAX;
+    const bool pf = gemm && nt > NMAX;
     if (pf) attn_pf(il, nt, p0);
     else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
@@ -1229,12 +1234,14 @@ const float * Glimmer::pass_head(int nt, int lm, float * host) {
     return lg + (size_t) (m - 1) * V;
 }
 
-const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
+const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bool mvp) {
     const GlimmerConfig & c = c_;
     if (nt < 1 || nt > T_) throw std::runtime_error("glimmer: pass of " + std::to_string(nt) + " tokens (1 .. " + std::to_string(T_) + ")");
+    if (mvp && (nt > nb_ || lm > 1)) throw std::runtime_error("glimmer: matvec pass of " + std::to_string(nt) + " rows (1 .. " + std::to_string(nb_) + ")");
     const int p0 = n_past_;
     if (p0 + nt > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens)");
-    const bool gemm = nt > NMAX || (vgemm_ > 0 && nt >= vgemm_);   // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
+    // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
+    const bool gemm = !mvp && (nt > NMAX || (vgemm_ > 0 && nt >= vgemm_));
     const bool pf_f16 = pf_f16_ && gemm && nt > NMAX && !Gemm::int8_path(M(0, "attn_q.weight")) &&
                         (int64_t) (c.n_head + c.n_head_kv) * HD <= c.n_ff && c.n_embd <= 2 * c.n_ff;
     if (gemm) gemm_->begin();

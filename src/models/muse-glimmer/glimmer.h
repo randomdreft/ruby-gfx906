@@ -62,6 +62,7 @@ bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as m
 class Glimmer {
 public:
     static constexpr int NMAX = 24;   // columns a forward_n (wide verify)
+    static constexpr int BMAX = 64;   // columns a pass on the matvecs at most
     static constexpr int CMAX = 8;    // columns a matvec launch
     static constexpr int MAX_TAPS = 8;
 
@@ -149,12 +150,15 @@ private:
 
     // the pass: nt rows of input embeddings (host) at n_past_ .., n_past_ unchanged; lm: which rows get logits (0 none,
     // 1 the last into row 0, 2 all; host: copied there too). Returns the last row's device logits (rank 0).
-    const float * pass(const float * rows, int nt, int lm, float * host);
+    // mvp: on the matvecs and the split-K attention whatever nt (up to nb_ rows; lm 0 or 1), as a decode of each row
+    const float * pass(const float * rows, int nt, int lm, float * host, bool mvp = false);
+    // every Q4_K product of a pass on k_gl_w4 at any width: a matvec pass's row has decode()'s bits
+    bool mv_exact() const { return all_w4_ && w4min_ == 1 && vgemm_ == 0; }
     const float * pass_head(int nt, int lm, float * host);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
     void layer(int il, int nt, int p0, bool gemm, bool pf_f16);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
-    void attn_dec(int il, int nt, int p0);    // nt <= NMAX: split-K attention (decode / verify)
+    void attn_dec(int il, int nt, int p0);    // nt <= nb_: split-K attention (decode / verify / a matvec pass)
     void attn_pf(int il, int nt, int p0);     // prefill chunk: K-tiled online-softmax rocBLAS
     void attn_pf_h(int il, int nt, int p0, const void * q_scaled, const void * fg_gate, int64_t fg_stride, int64_t gate_off, void * ao_h);
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
@@ -175,6 +179,8 @@ private:
     std::unique_ptr<Gemm> gemm_;
     void * blas_ = nullptr;                   // rocblas_handle (prefill attention)
     int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = 25;
+    int nb_ = NMAX;                           // rows a matvec pass at most (NMAX .. BMAX)
+    bool all_w4_ = false;                     // every layer matrix passes gl_w4_ok
     // tensor split: rank 0 owns ts_ (the comm, rank 1's object, its worker); comm_ is set on both
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;
