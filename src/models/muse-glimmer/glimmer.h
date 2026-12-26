@@ -22,12 +22,14 @@
 // Wave 2A speed knobs (env, read at construction):
 //   G9_GL_W4=n (default 2)    forward_n / prefill heads / lm_head_raw of >= n columns run the Q4_K matvecs through k_gl_w4
 //                             (gl_w4.{h,hip}): the weights read once for up to 16 columns, the q8_1 products in packed int16
-//                             (v_pk_mad_i16, no v_dot4 on gfx900). Exact integer dot products, the float sums grouped
+//                             (v_pk_mad_i16, or v_dot4_i32_i8: G9_GL_W4_DOT4). Exact integer dot products, the float sums grouped
 //                             differently from mv_q8's (no bug: test_dflash2 [4]), so at n = 2 a verify column's logits are
 //                             not decode()'s bits, and 52 layers of q8_1 re-quantisation grow the last-bit gap to ~0.2 in the
 //                             logits. n = 1: decode runs every Q4_K product there too (no mv_q8_glu / mv_q8_pair), and since a
 //                             k_gl_w4 column's sum does not depend on the launch's width, forward_n == decode() bit for bit
 //                             again (g9-gen --check-n), at whatever decode speed k_gl_w4<1> has. 0: off (mv_q8 everywhere).
+//   G9_GL_W4_DOT4 (1)         k_gl_w4's sub-block products as v_dot4_i32_i8 on 10-dword activation records (gl_w4.h); the same
+//                             bits as 0, the v_pk_mad_i16 kernel on 20-dword records.
 //   G9_GL_VERIFY_GEMM=n (0)   forward_n of >= n columns through the prefill GEMM (fp16 dequant + rocBLAS) instead.
 //   G9_GL_GEMM_F16 (1)        set G9_GEMM_F16=1 (unless already set): fp16 products for every K (Glimmer's 6656 / 9984 are
 //                             past gemm.hip's 4096 default, which ran them at half rate in fp32).

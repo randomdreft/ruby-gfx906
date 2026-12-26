@@ -8,6 +8,10 @@
 // a 32-weight sub-block's integer dot product with a column is 16 v_pk_mad_i16 (two products an instruction; nibble x q8
 // sums of 16 stay below 2^15: 16 x 15 x 127 = 30480).
 //
+// gfx906 has v_dot4_i32_i8, so by default (G9_GL_W4_DOT4, 0: the v_pk_mad_i16 kernel above) a sub-block against a column is 8
+// of them: the weights' nibbles as bytes, the activations as the q8_1 block's own 8 dwords, in records of 10 dwords instead of
+// 20. The integer sums are the same and the float steps are untouched, so every bit of the result is the same.
+//
 // Arithmetic, a column t and a row (audited against vec_dot_q4_K_q8_1 / dequantize_row_q4_K, test_dflash2 [4]):
 //   for each superblock (d, dmin fp16) and sub-block sb (6-bit sc, m from get_scale_min_k4), q8_1 block (d8, q[32]):
 //     acc = fmaf(d8 * (d * sc), dot, acc);  acc = fmaf(-(d8 * sum q), dmin * m, acc)
@@ -36,6 +40,8 @@ constexpr int GLW4_NT = 16;     // columns a launch at most (more: several launc
 
 // Q4_K, one matrix, whole 256-weight superblocks, in ROW (ggml rows) or v4 with one block a superblock (g 1, W 36)
 bool gl_w4_ok(const DevMat & W);
+// true when k_gl_w4 takes v_dot4_i32_i8 and the 10-dword activation records (G9_GL_W4_DOT4, default 1), read once
+bool gl_w4_use_dot4();
 // scratch for the packed activations of nt columns at row length K (gl_w4_mv grows a smaller one, which syncs the device)
 size_t gl_w4_rec_bytes(int64_t K, int nt);
 // out[j][t * os[j] + row] = W[j] row . column t, for nw (1 .. GLW4_JOBS) matrices of one K on the same q8_1 columns xq
@@ -68,6 +74,18 @@ G9_GLW4_HD void unpack(const uint32_t * r, int sb, uint32_t (&wq)[16]) {
 G9_GLW4_HD uint32_t rec_word(const int8_t * q, int w) {
     const int c = w >> 1, o = w & 1;
     return (uint32_t) (uint16_t) (int16_t) q[4 * c + o] | (uint32_t) (uint16_t) (int16_t) q[4 * c + o + 2] << 16;
+}
+
+// the dot4 kernel's forms of the two above: sub-block sb's 32 nibbles as 8 dwords of 4 bytes (weights 4c .. 4c + 3 in dword c),
+// and dword w < 8 of a q8_1 block's record, its int8s 4w .. 4w + 3 as they are
+G9_GLW4_HD void unpack_dot4(const uint32_t * r, int sb, uint32_t (&wq)[8]) {
+#pragma unroll
+    for (int c = 0; c < 8; ++c) wq[c] = (r[4 + 8 * (sb >> 1) + c] >> (4 * (sb & 1))) & 0x0F0F0F0Fu;
+}
+
+G9_GLW4_HD uint32_t rec_dot4(const int8_t * q, int w) {
+    return (uint32_t) (uint8_t) q[4 * w] | (uint32_t) (uint8_t) q[4 * w + 1] << 8 | (uint32_t) (uint8_t) q[4 * w + 2] << 16 |
+           (uint32_t) (uint8_t) q[4 * w + 3] << 24;
 }
 
 } // namespace glw4

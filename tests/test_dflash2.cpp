@@ -12,8 +12,9 @@
 //      the file's real selector tables
 //   4. k_gl_w4's arithmetic (gl_w4.h, the kernel every Q4_K product of Glimmer's verify and of this drafter runs on) on
 //      the file's real Q4_K matrices: the shared helpers' nibble / scale / activation packing, with v_pk_mad_i16 emulated
-//      in 16-bit lanes, give exactly the integer dot products of an independent block_q4_K decode (itself checked against
-//      ggml's dequantize_row_q4_K); the kernel's float grouping vs an fp64 reference, beside mv_q8's ROW grouping
+//      in 16-bit lanes and v_dot4_i32_i8 in signed bytes, give exactly the integer dot products of an independent
+//      block_q4_K decode (itself checked against ggml's dequantize_row_q4_K); the kernel's float grouping vs an fp64
+//      reference, beside mv_q8's ROW grouping
 // explicit paths: g9core's include directories list src/models/qwen4-35b-a3b (its own dflash2.h) before muse-glimmer
 #include "../src/models/muse-glimmer/dflash2.h"
 #include "../src/models/muse-glimmer/gl_w4.h"
@@ -552,6 +553,13 @@ static int pk_dot(const uint32_t (&w)[16], const uint32_t * y) {
     }
     return (int) (int16_t) lo + (int) (int16_t) hi;
 }
+// v_dot4_i32_i8 over 8 dwords: 4 signed-byte products each (the nibbles 0 .. 15 are positive as int8), summed in 32 bits
+static int d4_dot(const uint32_t (&w)[8], const uint32_t * y) {
+    int s = 0;
+    for (int k = 0; k < 8; ++k)
+        for (int e = 0; e < 4; ++e) s += (int) (int8_t) (w[k] >> (8 * e)) * (int) (int8_t) (y[k] >> (8 * e));
+    return s;
+}
 } // namespace w4t
 
 static void test_w4(const GGUFFile & f) {
@@ -580,15 +588,17 @@ static void test_w4(const GGUFFile & f) {
         for (int c = 0; c < NC; ++c) quant(x.data() + (size_t) c * K, (int) K, y.data() + (size_t) c * K / 32);
         // the activation records (k_gl_w4y): 16 words a block and column, the sum of the int8s
         std::vector<uint32_t> rec((size_t) NC * K / 32 * 16);
+        std::vector<uint32_t> rec4((size_t) NC * K / 32 * 8);   // the dot4 kernel's: 8 dwords a block and column
         std::vector<int> qsum((size_t) NC * K / 32);
         for (size_t b = 0; b < qsum.size(); ++b) {
             for (int w = 0; w < 16; ++w) rec[b * 16 + w] = glw4::rec_word(y[b].q, w);
+            for (int w = 0; w < 8; ++w) rec4[b * 8 + w] = glw4::rec_dot4(y[b].q, w);
             int sq = 0;
             for (int k = 0; k < 32; ++k) sq += y[b].q[k];
             qsum[b] = sq;
         }
         const uint8_t * W = (const uint8_t *) f.data(*t);
-        size_t deq_bad = 0, sm_bad = 0, int_bad = 0;
+        size_t deq_bad = 0, sm_bad = 0, int_bad = 0, d4_bad = 0;
         double w4_rel = 0, row_rel = 0, w4_row = 0, max_out = 0, w4_abs = 0;
         std::vector<float> deq(256);
         for (int ir = 0; ir < NR; ++ir) {
@@ -620,6 +630,8 @@ static void test_w4(const GGUFFile & f) {
                     sm_bad += sc != rs || mm != rm;
                     uint32_t wq[16];
                     glw4::unpack(r, sb, wq);
+                    uint32_t wq4[8];
+                    glw4::unpack_dot4(r, sb, wq4);
                     const float dsc = d * (float) sc, dmm = dmin * (float) mm;
                     for (int c = 0; c < NC; ++c) {
                         const size_t b = (size_t) c * K / 32 + sbk * 8 + sb;
@@ -628,6 +640,7 @@ static void test_w4(const GGUFFile & f) {
                         for (int k = 0; k < 32; ++k) ref += ref_nib(blk, 32 * sb + k) * q.q[k];
                         const int dot = pk_dot(wq, &rec[b * 16]);
                         int_bad += dot != ref;
+                        d4_bad += d4_dot(wq4, &rec4[b * 8]) != ref;
                         // k_gl_w4's float steps (this wave's accumulator)
                         const float d8s = q.d * (float) qsum[b];
                         red[c][wv] = std::fma(q.d * dsc, (float) dot, red[c][wv]);
@@ -662,6 +675,7 @@ static void test_w4(const GGUFFile & f) {
         CHECK(deq_bad == 0, "%s: reference decode differs from dequantize_row_q4_K on %zu weights", nm, deq_bad);
         CHECK(sm_bad == 0, "%s: glw4::scale_min differs from get_scale_min_k4 %zu times", nm, sm_bad);
         CHECK(int_bad == 0, "%s: k_gl_w4's integer dot differs %zu times", nm, int_bad);
+        CHECK(d4_bad == 0, "%s: k_gl_w4's v_dot4 integer dot differs %zu times", nm, d4_bad);
         CHECK(w4_rel < 4e-6 && row_rel < 4e-6, "%s: float error %.2e / %.2e of sum |terms| (fp32 rounding is ~1e-7)", nm, w4_rel, row_rel);
     }
     // the activation record order against the kernel's pair order, on every int8 pair (no file needed)
