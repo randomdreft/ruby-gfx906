@@ -408,6 +408,7 @@ public:
                     if (dft_) set_tap(a + n > e - dfl2::CAP);
                     const auto tf = clk::now();
                     if (img) m.prefill_embd(rows.data(), n);
+                    else if (a + n < N) m.prefill_more(&T[a], n, N - 1 - (a + n));   // no logits: a pipeline may read it (G9_GL_PF_PIPE)
                     else m.prefill(&T[a], n);
                     if (batch_) G9_CK(hipStreamSynchronize(m.stream()));   // the chunk's own time: the next pass is the decoders'
                     const double chunk_ms = std::chrono::duration<double, std::milli>(clk::now() - tf).count();
@@ -423,7 +424,7 @@ public:
             if (S.ck && N - 1 >= ck_min_ && (int) L < N - 1) {   // the last token on its own, behind the checkpoint
                 const int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
                 // a checkpoint's copy: in a turn (taken here, let go by the chunk behind it)
-                S.ck->prefill(T, (int) L, m.stream(), feed, [&] { if (!turn) turn.emplace(*this, S); set_tap(true); put_bounds(S); },
+                S.ck->prefill(T, (int) L, m.stream(), feed, [&] { if (!turn) turn.emplace(*this, S); m.prefill_sync(); set_tap(true); put_bounds(S); },
                               [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
                 feed(N - 1, N);
             } else {   // the last token on its own here too: its rows and logits are the same bits when the rest comes from the cache
@@ -677,7 +678,7 @@ public:
                                 "+ %.4f ms a column for every 1000 tokens of context, a draft %.1f ms, %.1f tokens a s\n", sl.c_str(), n_cut, n_dfl, n_skip, cost_.a(), cost_.b(), cost_.k(), draft_ms_, 1e3 * (batch_ ? brate_.raw() : S.rate.raw()));
         } catch (const ReadGone &) {   // the client left while its prompt was read (between two turns): what was read is kept
             bool ok = false;
-            try { if (!turn) turn.emplace(*this, S); ok = m.n_past() == (int) S.cur.size(); } catch (...) {}
+            try { if (!turn) turn.emplace(*this, S); m.prefill_sync(); ok = m.n_past() == (int) S.cur.size(); } catch (...) {}   // no chunk of it is still on its way
             if (ok) turn.reset(); else fail_slot(turn, S);
             out.finish = "cancelled";
             out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();

@@ -63,6 +63,8 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     return ok ? 0 : 1;
 }
 
+static bool g_kv_sum = false;     // --kv-sum: Glimmer, the prompt read as a server reads it, then a hash of the caches and the logits
+static int g_kv_split = 0;        // --kv-split K: --kv-sum with the first K tokens read by plain prefill() calls of a chunk each (a cached prefix)
 static int g_check_multi = 0;   // --check-multi S: Glimmer's forward_multi over S sequences vs decode() of each alone
 
 // the tokens after the latest earlier occurrence of the last k (4 .. 2) tokens of h, at most nmax (prompt lookup)
@@ -83,7 +85,8 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
 // Muse Glimmer: plain decode (sampler), --lookup and / or --dflash-file F (greedy: prompt-lookup drafts, else DFlash-2's,
 // verified by forward_n; the text is plain greedy decoding's), --check-n (forward_n columns vs decode, bit for bit),
 // --check-pf (decode vs batched prefill, KLD), --check-multi S (forward_multi's columns vs decode of each of S sequences
-// alone, bit for bit), --pp N (prefill bench).
+// alone, bit for bit), --kv-sum (the prompt read as a server reads it, then hashes of both ranks' K / V and of the logits:
+// two ways of reading that give the same state print the same line), --pp N (prefill bench).
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
                        bool lookup, const std::string & dflash, int dfl_n_max, bool unsupported) {
@@ -131,6 +134,46 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 const double dt = std::chrono::duration<double>(clk::now() - t0).count();
                 if (it) fprintf(stderr, "pp %d: %.2f s (%.1f tok/s)\n", pp, dt, pp / dt);
             }
+            return 0;
+        }
+        if (g_kv_sum) {   // two ways of reading (G9_GL_PF_PIPE, G9_PCHUNK ..) gave the same state: the same hashes
+            const int P = (int) toks.size(), ch = m.pchunk();
+            if (P < 2) { fprintf(stderr, "g9-gen: --kv-sum needs a prompt of 2+ tokens\n"); return 1; }
+            const auto t0 = clk::now();
+            const int K = std::max(0, std::min(g_kv_split, P - 1));
+            for (int a = 0; a < K; a += ch) m.prefill(toks.data() + a, std::min(ch, K - a));
+            for (int a = K; a < P - 1; a += ch) {
+                const int cnt = std::min(ch, P - 1 - a);
+                m.prefill_more(toks.data() + a, cnt, P - 1 - a - cnt);
+            }
+            m.prefill(&toks[(size_t) P - 1], 1);
+            std::vector<float> row(V);
+            m.logits_to_host(row.data());
+            const double sec = std::chrono::duration<double>(clk::now() - t0).count();
+            auto fnv = [](uint64_t h, const void * p, size_t n) {
+                const unsigned char * b = (const unsigned char *) p;
+                for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+                return h;
+            };
+            uint64_t hk[2] = {1469598103934665603ull, 1469598103934665603ull};
+            size_t nb = 0;
+            std::vector<char> buf;
+            for (int rk = 0; rk < 2; ++rk) {
+                std::vector<StateRegion> rg = m.seq_regions(rk, m.n_past());
+                for (auto & x : m.state_regions(rk)) rg.push_back(x);
+                for (auto & x : rg) {
+                    buf.resize(x.bytes);
+                    hipStream_t st = x.s ? x.s : rk == 1 && m.peer_stream() ? m.peer_stream() : m.stream();
+                    G9_CK(hipMemcpyAsync(buf.data(), x.dev, x.bytes, hipMemcpyDeviceToHost, st));
+                    G9_CK(hipStreamSynchronize(st));
+                    hk[rk] = fnv(hk[rk], buf.data(), x.bytes);
+                    nb += x.bytes;
+                }
+            }
+            const uint64_t hl = fnv(1469598103934665603ull, row.data(), (size_t) V * 4);
+            printf("kv-sum: %d tokens in %.2f s (%.1f tok/s); K and V %016llx %016llx (%.1f MB), logits %016llx, next token %d%s\n", P, sec, P / sec,
+                   (unsigned long long) hk[0], (unsigned long long) hk[1], nb / 1e6, (unsigned long long) hl,
+                   (int) (std::max_element(row.begin(), row.end()) - row.begin()), m.pf_pipe() ? " [pipeline]" : "");
             return 0;
         }
         if (g_check_multi > 0) {
@@ -374,6 +417,8 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") mtp_gap = std::stof(next());       // adaptive depth (as G9_MTP_GAP)
         else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
+        else if (a == "--kv-sum") g_kv_sum = true;   // Glimmer: read the prompt (chunks, the last token alone), hash K / V and the logits
+        else if (a == "--kv-split") { g_kv_split = std::stoi(next()); g_kv_sum = true; }
         else if (a == "--check-multi") g_check_multi = std::stoi(next());   // Glimmer: forward_multi over N sequences vs decode()
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());

@@ -678,6 +678,7 @@ int env_int(const char * n, int d) { const char * v = getenv(n); return v && *v 
 } // namespace
 
 #include "tsplit.inc"
+#include "pipeline.inc"
 
 // ------------------------------------------------------------------ construction
 
@@ -696,6 +697,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     int b = -1;
     if (peer_of) {
         comm_ = peer_of->comm; rank_ = peer_of->rank; dev_ = peer_of->dev;
+        if (peer_of->hi >= 0) { lo_ = peer_of->lo; hi_ = peer_of->hi; part_ly_ = true; }
         G9_CK(hipSetDevice(dev_));
     } else if (tse && *tse) {
         int a = -1, nd = 0;
@@ -714,6 +716,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         G9_CK(hipGetDevice(&dev_));
     if (comm_) c_ = glimmer_ts_config(c0);
     const GlimmerConfig & c = c_;
+    if (!part_ly_) hi_ = c.n_layer;
     if (o_.n_ctx < 1 || o_.n_ctx > c.n_ctx_train) throw std::runtime_error("glimmer: n_ctx " + std::to_string(o_.n_ctx) + " (1 .. " +
                                                                            std::to_string(c.n_ctx_train) + ")");
     // rank 1's half loads on the worker thread while rank 0 loads here
@@ -723,7 +726,8 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         const RankArg arg{comm_, 1, b};
         g->worker->post([g, &f, c0, o, arg] { g->peer.reset(new Glimmer(f, c0, o, &arg)); });
     }
-    G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    if (peer_of && peer_of->st) { st_ = peer_of->st; own_st_ = false; }
+    else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
     const int rk = comm_ ? rank_ : -1;
@@ -738,12 +742,14 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             return weight_layout(t);
         };
     }
-    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied); }, true, cut, comm_ ? rank_ : 0, {}, lfn);
-    if (rank_ == 0) lm_ = &w_.mat(tied ? "token_embd.weight" : "output.weight");
+    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied) || pipe_skip(t); }, true, cut, comm_ ? rank_ : 0, {}, lfn);
+    const bool has_lm = rank_ == 0 && !part_ly_;   // not a pipeline stage's other half
+    if (has_lm) lm_ = &w_.mat(tied ? "token_embd.weight" : "output.weight");
 
     pm_ = std::max(NMAX + 1, env_int("G9_PCHUNK", o.prefill_chunk));
     pf_min_ = env_int("G9_PF_MIN", NMAX + 1);
     nb_ = std::max(nb_, std::min(BMAX, o.n_batch));
+    if (part_ly_) nb_ = NMAX;   // a pipeline stage's other half runs prefill chunks only
     T_ = std::max(pm_, nb_);
     const int E = c.n_embd, F = c.n_ff, Hq = c.n_head, Hkv = c.n_head_kv;
     kvrow_ = (int64_t) Hkv * HD;
@@ -760,7 +766,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     q_.alloc(T * Hq * HD * 4); g_.alloc(T * Hq * HD * 4); ao_.alloc(T * Hq * HD * 4);
     k_.alloc(T * Hkv * HD * 4); v_.alloc(T * Hkv * HD * 4);
     fg_.alloc(T * F * 4); fu_.alloc(T * F * 4);
-    if (rank_ == 0) logits_.alloc((size_t) nb_ * c.n_vocab * 4);
+    if (has_lm) logits_.alloc((size_t) nb_ * c.n_vocab * 4);
     nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
     part_.alloc((size_t) nb_ * Hq * nchmax_ * (HD + 2) * 4);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
@@ -768,7 +774,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
     G9_CK(hipEventRecord(pin_ev_, st_));
     amax_.alloc(nb_ * 4);
-    if (rank_ == 0) {
+    if (has_lm) {
         lmq8_.alloc((size_t) NMAX * q8_bytes(c0_.n_embd)); lmq8_rows_ = NMAX;   // lm_head_raw (drafter blocks <= 16 rows)
         tk_nb_ = (c0_.n_vocab + 4095) / 4096;
         const size_t tks = (size_t) NMAX * (size_t) (tk_nb_ + 1) * 64 * 4;
@@ -789,7 +795,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     {   // k_gl_w4's activation records at the widest K and launch (gl_w4_mv grows them past that; a grow syncs the device)
         const int64_t kmax = std::max({(int64_t) E, (int64_t) F, (int64_t) Hq * HD});
         w4y_.alloc(gl_w4_rec_bytes(kmax, GLW4_NT));
-        if (rank_ == 0) lmw4y_.alloc(gl_w4_rec_bytes(c0_.n_embd, GLW4_NT));
+        if (has_lm) lmw4y_.alloc(gl_w4_rec_bytes(c0_.n_embd, GLW4_NT));
     }
     gemm_ = std::make_unique<Gemm>(st_, env_int("G9_GL_GEMM_OWNQ", 1) != 0);   // dequantise on a hardware queue of its own
     rocblas_handle h = nullptr;
@@ -799,7 +805,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     blas_ = h;
     tap_of_.assign(c.n_layer, -1);
     all_w4_ = true;
-    for (int il = 0; il < c.n_layer; ++il)
+    for (int il = lo_; il < hi_; ++il)
         for (const char * n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight", "ffn_gate.weight",
                                "ffn_up.weight", "ffn_down.weight"})
             all_w4_ = all_w4_ && gl_w4_ok(M(il, n));
@@ -808,10 +814,12 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         std::exception_ptr e = ts_->worker->wait();
         if (e) std::rethrow_exception(e);
         G9_CK(hipSetDevice(dev_));
+        pipe_min_ = std::max(0, env_int("G9_GL_PF_PIPE", 0));   // prompts from this many tokens are read as a pipeline (pipeline.inc)
     }
 }
 
 Glimmer::~Glimmer() {
+    pipe_.reset();   // before the ranks its stages run on
     if (st_) (void) hipStreamSynchronize(st_);
     ts_.reset();   // rank 1 (its worker joined first)
     if (blas_) (void) rocblas_destroy_handle((rocblas_handle) blas_);
@@ -821,14 +829,15 @@ Glimmer::~Glimmer() {
     if (tkv_h_) (void) hipHostFree(tkv_h_);
     if (tki_h_) (void) hipHostFree(tki_h_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
-    if (st_) (void) hipStreamDestroy(st_);
+    if (st_ && own_st_) (void) hipStreamDestroy(st_);
 }
 
 // ------------------------------------------------------------------ tensor split plumbing
 
 bool Glimmer::ts_fan() const { return ts_ && !ts_->inside; }
 
-template <class F> auto Glimmer::ts_run(F f) {
+template <class F> auto Glimmer::ts_run(F f, int touch) {
+    if (pipe_) pipe_gate(touch);
     GlTsGroup & g = *ts_;
     G9_CK(hipSetDevice(dev_));   // the caller may be a new thread
     struct Join {
@@ -851,6 +860,7 @@ template <class F> auto Glimmer::ts_run(F f) {
 }
 
 void Glimmer::ts_sum(float * x, size_t n) {
+    if (psum_) { pipe_sum(x, n); return; }
     if (comm_) comm_->sum(rank_, x, n, st_);
 }
 
@@ -865,7 +875,7 @@ hipStream_t Glimmer::peer_stream() const { return ts_ ? ts_->peer->st_ : nullptr
 void Glimmer::alloc_kv(std::vector<DevBuf> & kc, std::vector<DevBuf> & vc) {
     kc.resize(c_.n_layer); vc.resize(c_.n_layer);
     for (int il = 0; il < c_.n_layer; ++il) {
-        const size_t rows = c_.is_swa[il] ? W_ : o_.n_ctx;
+        const size_t rows = !has_layer(il) ? 0 : c_.is_swa[il] ? W_ : o_.n_ctx;
         kc[il].alloc(rows * kvrow_ * 2);
         vc[il].alloc(rows * kvrow_ * 2);
     }
@@ -876,7 +886,7 @@ void Glimmer::alloc_kv(std::vector<DevBuf> & kc, std::vector<DevBuf> & vc) {
 void Glimmer::select(int slot) {
     if (slot == sel_) return;   // both ranks hold the same one
     if (slot < 0 || slot >= (int) seqs_.size()) throw std::runtime_error("glimmer: select slot " + std::to_string(slot) + " of " + std::to_string(seqs_.size()));
-    if (ts_fan()) { ts_run([=](Glimmer & r) { r.select(slot); }); return; }
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.select(slot); }, 0); return; }
     Seq & out = seqs_[sel_], & in = seqs_[slot];
     out.kc.swap(kc_); out.vc.swap(vc_);
     out.n_past = n_past_; out.sbase = sbase_;
@@ -920,6 +930,7 @@ int Glimmer::swa_ring_of(int p0, int nt, int & sbase) const {
 }
 
 std::vector<StateRegion> Glimmer::state_regions(int rank) const {
+    if (pipe_) const_cast<Glimmer *>(this)->pipe_gate(-1);   // the rows a pipeline still owes
     if (rank == 1) {
         if (!ts_) return {};
         auto r = ts_->peer->state_regions(0);
@@ -933,6 +944,7 @@ std::vector<StateRegion> Glimmer::state_regions(int rank) const {
 }
 
 std::vector<StateRegion> Glimmer::seq_regions(int rank, int n) const {
+    if (pipe_) const_cast<Glimmer *>(this)->pipe_gate(-1);
     if (rank == 1) return ts_ ? ts_->peer->seq_regions(0, n) : std::vector<StateRegion>{};
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
@@ -951,7 +963,7 @@ void Glimmer::set_restored(int n) {
 // ------------------------------------------------------------------ taps
 
 void Glimmer::set_tap_layers(std::vector<int> layers) {
-    if (ts_fan()) { ts_run([layers](Glimmer & r) { r.set_tap_layers(layers); }); return; }
+    if (ts_fan()) { ts_run([layers](Glimmer & r) { r.set_tap_layers(layers); }, 0); return; }
     if ((int) layers.size() > MAX_TAPS) throw std::runtime_error("glimmer: more than 8 tap layers");
     for (int il : layers) if (il < 0 || il >= c_.n_layer) throw std::runtime_error("glimmer: tap layer " + std::to_string(il) + " out of range");
     G9_CK(hipStreamSynchronize(st_));
@@ -1392,7 +1404,7 @@ void Glimmer::commit(int a) {
 // ---- one pass, several sequences
 
 void Glimmer::forward_multi(const MultiSeg * segs, int nseg, const int32_t * toks) {
-    if (ts_fan()) { ts_run([=](Glimmer & r) { r.forward_multi(segs, nseg, toks); }); return; }
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.forward_multi(segs, nseg, toks); }, pipe_in(segs, nseg)); return; }
     int nt = 0;
     uint64_t seen = 0;
     if (nseg < 1) throw std::runtime_error("glimmer: forward_multi without a segment");
@@ -1412,7 +1424,7 @@ void Glimmer::forward_multi(const MultiSeg * segs, int nseg, const int32_t * tok
 }
 
 void Glimmer::commit_multi(const int * a) {
-    if (ts_fan()) { ts_run([=](Glimmer & r) { r.commit_multi(a); }); return; }
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.commit_multi(a); }, pipe_in(mseg_.data(), (int) mseg_.size())); return; }
     for (size_t i = 0; i < mseg_.size(); ++i)
         if (a[i] < 0 || a[i] > mseg_[i].n) throw std::runtime_error("glimmer: commit_multi " + std::to_string(a[i]) + " of " + std::to_string(mseg_[i].n) + " columns");
     for (size_t i = 0; i < mseg_.size(); ++i) (mseg_[i].slot == sel_ ? n_past_ : seqs_[(size_t) mseg_[i].slot].n_past) += a[i];
@@ -1469,6 +1481,10 @@ const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int
 }
 
 const float * Glimmer::prefill(const int32_t * toks, int n, float * all_logits) {
+    if (pipe_min_ > 0 && !all_logits && ts_fan()) {   // all but the last chunk (its logits are the call's) through the pipeline
+        const int d = pipe_feed(toks, n, 0, false);
+        toks += d; n -= d;
+    }
     if (ts_fan()) return ts_run([=](Glimmer & r) { return r.prefill(toks, n, r.rank_ == 0 ? all_logits : nullptr); });
     return prefill_any(toks, nullptr, n, all_logits);
 }
